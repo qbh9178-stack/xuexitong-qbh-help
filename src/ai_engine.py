@@ -141,8 +141,106 @@ def format_question_prompt(q: dict) -> str:
     return "\n".join(lines)
 
 
+_ANSWER_KEYS = (
+    "answers", "answer", "correct_answers", "correctAnswers", "correct", "result",
+    "selection", "selected", "keys", "option", "options", "答案", "正确答案",
+)
+
+
+def _norm_text(s: str) -> str:
+    return re.sub(r"[\s\u00a0]+", "", str(s or "")).strip().lower()
+
+
+def _tokens_from_scalar(value, options: list[dict]) -> list[str]:
+    """把模型答案中的单个值（字母/文本/序号/对象）转成选项 key；无法识别时返回空列表。"""
+    valid_list = [str(o.get("key", "")).upper() for o in options]
+    valid = set(valid_list)
+    if isinstance(value, bool):
+        return []
+    if isinstance(value, (int, float)):
+        # 数字序号：1 起始优先；若出现 0 则按 0 起始处理由外层统一决定，这里只做 1 起始。
+        n = int(value)
+        if 1 <= n <= len(valid_list):
+            return [valid_list[n - 1]]
+        return []
+    if isinstance(value, dict):
+        # 兼容 {"A": true, "B": false} / {"key":"A"} / {"answer":"A"}
+        explicit = None
+        for k in ("key", "option", "answer", "value", "label", "id"):
+            if k in value and isinstance(value[k], (str, int)):
+                explicit = value[k]
+                break
+        if explicit is not None:
+            return _tokens_from_scalar(explicit, options)
+        picked: list[str] = []
+        for k, v in value.items():
+            ku = str(k).strip().upper()
+            truthy = v is True or (isinstance(v, (int, float)) and not isinstance(v, bool) and v == 1)
+            if ku in valid and truthy:
+                picked.append(ku)
+        return picked
+    if not isinstance(value, str):
+        return []
+    s = value.strip()
+    if not s:
+        return []
+    # 1) 模型直接返回完整选项文本
+    ns = _norm_text(s).rstrip(".。")
+    for o in options:
+        ot = _norm_text(str(o.get("text", ""))).rstrip(".。")
+        if ot and (ns == ot or (len(ns) >= 2 and ns == _norm_text(str(o.get("key", ""))) + ot)):
+            return [str(o.get("key", "")).upper()]
+    # 2) 逗号/顿号/空格分隔的字母，或连续字母（如 "ACD"）
+    compact = re.sub(r"[\s,，、;；/|&+和与及]+", "", s).upper().strip(".。")
+    if compact and all(ch in valid for ch in compact):
+        return list(compact)
+    # 2.5) 形如 "A. 选项甲、C. 选项丙" 的带标号列表：提取后跟标点的独立字母
+    labeled = re.findall(r"(?<![A-Za-z])([A-Z])\s*[.、:：)）]\s*", s.upper())
+    if labeled and all(ch in valid for ch in labeled):
+        return labeled
+    # 3) 形如 "A. 选项内容" / "A、C 两项正确" 的前导选项字母序列
+    m = re.match(r"^\s*([A-Za-z](?:\s*[,，、;；/|&+和与及]\s*[A-Za-z])*)", s)
+    if m:
+        letters = re.findall(r"[A-Za-z]", m.group(1).upper())
+        if letters and all(ch in valid for ch in letters):
+            return letters
+    # 4) 纯数字字符串 "1, 2, 3"：交给外层按 0/1 起始判断；此处先按 1 起始
+    if re.fullmatch(r"[\s\d,，、;；]+", s):
+        nums = [int(x) for x in re.findall(r"\d+", s)]
+        out: list[str] = []
+        for n in nums:
+            if 1 <= n <= len(valid_list):
+                out.append(valid_list[n - 1])
+            else:
+                return []
+        return out
+    # 5) 混合文本兜底：提取独立的单个大写字母或 x. 形式，要求全部有效
+    found = re.findall(r"(?<![A-Za-z])([A-Z])(?![A-Za-z])", s.upper())
+    if found and all(ch in valid for ch in found):
+        return found
+    return []
+
+
+def _extract_raw_answer(data: dict):
+    for k in _ANSWER_KEYS:
+        if k in data and data[k] is not None:
+            return data[k]
+    # 兼容中文/其它键名：值看起来像答案的字符串/列表
+    for k, v in data.items():
+        if isinstance(v, (str, list, dict)) and not isinstance(v, bool):
+            return v
+    return None
+
+
 def parse_answer_json(content: str, question: dict) -> list[str]:
-    """解析模型输出并校验选项字母；返回规范化后的答案键列表。"""
+    """解析模型输出并校验选项 key；返回规范化、排序后的答案 key 列表。
+
+    v3.3 起兼容：
+    - 选项字母超过 H（按题目实际选项 A..Z 校验）；
+    - {"answers":["A","C"]} / {"answer":"A,C"} / {"answers":"A、C、D"} / {"answers":"ACD"}；
+    - {"answers":[1,3]}（1 起始序号）；{"answers":{"A":true,"C":true}}；
+    - 模型返回选项全文或带选项文本的列表。
+    """
     text = (content or "").strip()
     if not text:
         raise AIError("模型返回为空")
@@ -158,31 +256,62 @@ def parse_answer_json(content: str, question: dict) -> list[str]:
                 data = json.loads(m.group(0))
             except Exception:
                 data = None
+    options = question.get("options", []) or []
+    valid_list = [str(o.get("key", "")).upper() for o in options if str(o.get("key", "")).strip()]
+    valid = set(valid_list)
+    if not valid:
+        raise AIError("题目没有可用选项")
     if not isinstance(data, dict):
-        raise AIError("模型输出不是 JSON 对象")
-    raw = data.get("answers", data.get("answer"))
+        # 非 JSON 回复兜底：只有明确出现答案字母序列时才接受
+        m = re.search(r"(?:答案|正确选项|answer|answers)\s*[：:is]*\s*([A-Za-z][A-Za-z\s,，、;；/|&+和与及.]*)", text, flags=re.I)
+        if m:
+            toks = _tokens_from_scalar(m.group(1), options)
+            if toks:
+                data = {"answers": toks}
+        if not isinstance(data, dict):
+            raise AIError("模型输出不是 JSON 对象")
+    raw = _extract_raw_answer(data)
     if raw is None:
         raise AIError("JSON 缺少 answers 字段")
+
+    # 先把答案统一拆成候选列表
+    candidates: list = []
     if isinstance(raw, str):
-        tokens = re.findall(r"[A-Ha-h]", raw.upper())
-    elif isinstance(raw, (list, tuple)):
-        tokens = []
-        for item in raw:
-            tokens.extend(re.findall(r"[A-Ha-h]", str(item).upper()))
+        try:
+            nested = json.loads(raw)
+            if isinstance(nested, (list, dict)):
+                raw = nested
+        except Exception:
+            pass
+    if isinstance(raw, (list, tuple)):
+        # 若整组都是整数：有 0 则按 0 起始，否则按 1 起始
+        if raw and all(isinstance(x, int) and not isinstance(x, bool) for x in raw):
+            zero_based = any(x == 0 for x in raw)
+            nums = [x + 1 if zero_based else x for x in raw]
+            candidates = nums
+        else:
+            candidates = list(raw)
     else:
-        raise AIError("answers 字段类型不正确")
-    valid = {str(o.get("key", "")).upper() for o in question.get("options", [])}
-    tokens = [t.upper() for t in tokens]
-    if any(t not in valid for t in tokens):
-        raise AIError("答案中包含不存在的选项字母")
-    # 去重、按字母排序
-    tokens = sorted(set(tokens))
+        candidates = [raw]
+
+    tokens: list[str] = []
+    unknown: list[str] = []
+    for item in candidates:
+        got = _tokens_from_scalar(item, options)
+        if got:
+            tokens.extend(got)
+        elif str(item).strip():
+            unknown.append(str(item)[:40])
+    tokens = sorted(set(t.upper() for t in tokens if t.upper() in valid))
     if not tokens:
-        raise AIError("答案中没有有效选项字母")
+        snippet = (content or "").strip().replace("\n", " ")[:160]
+        raise AIError(f"答案中没有有效选项字母（有效选项：{','.join(valid_list)}；原始回复：{snippet}）")
+    if unknown:
+        # 例如四个选项的题模型却答了不存在的 C：不能静默丢掉 C 后把剩下的 B 当成答案。
+        raise AIError(f"答案中包含不存在或无法识别的选项：{'、'.join(unknown[:4])}（有效选项：{','.join(valid_list)}）")
     if question.get("type") in ("single", "judge"):
         if len(tokens) != 1:
-            # 单选/判断若模型给了多个，只在严格为一个时才接受
-            raise AIError("单选/判断题返回了多个选项")
+            raise AIError(f"单选/判断题返回了多个选项（{','.join(tokens)}）")
     if len(valid) == 1 and len(tokens) > 1:
         raise AIError("选项数量与答案不匹配")
     return tokens
@@ -195,7 +324,7 @@ class DeepSeekClient:
     model: str = DEFAULT_MODEL
     thinking: bool = False
     timeout: float = DEFAULT_TIMEOUT
-    format_retries: int = 1
+    format_retries: int = 2
     network_retries: int = 2
     total_usage: dict = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
     total_cost: float = 0.0
@@ -268,14 +397,17 @@ class DeepSeekClient:
         except Exception:
             raise AIError("DeepSeek 返回格式异常，无法解析 choices/message。") from None
 
-    def chat_json(self, question: dict) -> tuple[str, dict]:
+    def chat_json(self, question: dict, correction_hint: str = "") -> tuple[str, dict]:
         if not (self.api_key or "").strip():
             raise AIError("还没有配置 DeepSeek API Key。请点右上角“AI 设置”填写。")
+        user_prompt = format_question_prompt(question)
+        if correction_hint:
+            user_prompt += "\n\n上一次输出格式不符合要求：" + correction_hint[:240]
         payload = {
             "model": self.model or DEFAULT_MODEL,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": format_question_prompt(question)},
+                {"role": "user", "content": user_prompt},
             ],
             "response_format": {"type": "json_object"},
             "thinking": {"type": "enabled" if self.thinking else "disabled"},
@@ -298,13 +430,24 @@ class DeepSeekClient:
 
     def solve_question(self, question: dict) -> list[str]:
         last: Optional[Exception] = None
+        correction = ""
+        raw_snippets: list[str] = []
         for attempt in range(self.format_retries + 1):
-            content, _usage = self.chat_json(question)
+            content, _usage = self.chat_json(question, correction_hint=correction)
             try:
                 return parse_answer_json(content, question)
             except AIError as exc:
                 last = exc
-        raise AIError(f"第 {question.get('index', '?')} 题 AI 回答无法解析（{last}）")
+                snip = re.sub(r"\s+", " ", str(content or "")).strip()[:300]
+                raw_snippets.append(snip or "(空)")
+                valid = "/".join(str(o.get("key", "")).upper() for o in question.get("options", []))
+                correction = (
+                    f"{exc}。有效的选项字母只有：{valid}。"
+                    f"请只输出一个合法 JSON 对象，例如 {{\"answers\": [\"A\"]}}，"
+                    "answers 必须是这些选项字母组成的数组，多选有几个就列几个字母。"
+                )
+        raw_info = " | ".join(raw_snippets[-2:])
+        raise AIError(f"第 {question.get('index', '?')} 题 AI 回答连续 {self.format_retries + 1} 次无法解析（{last}）。模型原始回复：{raw_info}")
 
     def ping(self) -> tuple[bool, str]:
         q = {

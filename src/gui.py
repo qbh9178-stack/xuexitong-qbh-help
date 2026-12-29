@@ -1,4 +1,4 @@
-"""Modern CustomTkinter desktop front-end (v3.1 · DeepSeek 自动答题).
+"""Modern CustomTkinter desktop front-end (v4.0 · 全自动多作业).
 
 Key improvements over v2.0:
 - Stronger Edge/Playwright load stability: no_viewport when maximized, retry and
@@ -56,6 +56,12 @@ ROW_BG = "#F8FAFC"
 FONT_FAMILY = "Microsoft YaHei UI"
 MAX_RECENT_COURSES = 8
 POLL_INTERVAL_MS = 2000
+ANSWER_MODE_FEEDBACK = "feedback"
+ANSWER_MODE_DEEPSEEK = "deepseek"
+MODE_LABELS = {
+    ANSWER_MODE_FEEDBACK: "标准答案回显重做（全自动·默认）",
+    ANSWER_MODE_DEEPSEEK: "DeepSeek AI 首轮 + 自动订正",
+}
 
 
 def font(size: int, weight: str = "normal") -> ctk.CTkFont:
@@ -254,7 +260,7 @@ class DnDCTk(ctk.CTk, TkinterDnD.DnDWrapper):
 class AssistantApp:
     def __init__(self, root: ctk.CTk) -> None:
         self.root = root
-        self.root.title("学习通作业助手 v3.1")
+        self.root.title("学习通作业助手 v4.0")
         self.root.geometry("1260x860")
         self.root.minsize(1120, 740)
         self.root.configure(fg_color=BG)
@@ -273,6 +279,7 @@ class AssistantApp:
         self.ai_model: str = ai_engine.DEFAULT_MODEL
         self.ai_thinking: bool = False
         self.ai_auto_submit: bool = True
+        self.answer_mode: str = ANSWER_MODE_FEEDBACK
         self.ai_key_file = self.data_dir / "ai_key.dat"
         self._load_settings()
         self._load_ai_key()
@@ -357,6 +364,9 @@ class AssistantApp:
         self.ai_model = str(ai.get("model") or ai_engine.DEFAULT_MODEL).strip()
         self.ai_thinking = bool(ai.get("thinking", False))
         self.ai_auto_submit = bool(ai.get("auto_submit", True))
+        self.answer_mode = str(ai.get("answer_mode") or ANSWER_MODE_FEEDBACK)
+        if self.answer_mode not in (ANSWER_MODE_FEEDBACK, ANSWER_MODE_DEEPSEEK):
+            self.answer_mode = ANSWER_MODE_FEEDBACK
 
     def _load_ai_key(self) -> None:
         self.ai_api_key = ""
@@ -379,6 +389,7 @@ class AssistantApp:
                             "model": self.ai_model,
                             "thinking": self.ai_thinking,
                             "auto_submit": self.ai_auto_submit,
+                            "answer_mode": self.answer_mode,
                         },
                     },
                     ensure_ascii=False,
@@ -408,6 +419,12 @@ class AssistantApp:
         label = getattr(self, "ai_status_label", None)
         if label is None:
             return
+        if self.answer_mode == ANSWER_MODE_FEEDBACK:
+            label.configure(
+                text="答题模式：标准答案回显重做 · 全自动 · 无需 DeepSeek Key",
+                text_color=GREEN,
+            )
+            return
         if self.ai_api_key:
             mode = "自动提交" if self.ai_auto_submit else "只填不提交"
             think = "思考模式" if self.ai_thinking else "非思考模式"
@@ -417,7 +434,7 @@ class AssistantApp:
             )
         else:
             label.configure(
-                text="AI：未配置 — 点右上角“AI 设置”填写 DeepSeek API Key",
+                text="AI：未配置 — 点右上角“答题设置”填写 DeepSeek API Key，或切回全自动回显模式",
                 text_color=RED,
             )
 
@@ -429,31 +446,38 @@ class AssistantApp:
             thinking=self.ai_thinking,
         )
 
-    def _save_ai_settings(self, win, key: str, base_url: str, model: str, thinking: bool, auto_submit: bool) -> None:
+    def _save_ai_settings(self, win, key: str, base_url: str, model: str, thinking: bool, auto_submit: bool, answer_mode: str = ANSWER_MODE_FEEDBACK) -> None:
         key = (key or "").strip()
         base_url = (base_url or "").strip() or ai_engine.DEFAULT_BASE_URL
         model = (model or "").strip() or ai_engine.DEFAULT_MODEL
-        if not key:
+        if answer_mode not in (ANSWER_MODE_FEEDBACK, ANSWER_MODE_DEEPSEEK):
+            answer_mode = ANSWER_MODE_FEEDBACK
+        if answer_mode == ANSWER_MODE_DEEPSEEK and not key:
             messagebox.showwarning("缺少 API Key", "请填写 DeepSeek 开放平台创建的 API Key。", parent=win)
             return
         if not core.is_http_url(base_url):
             messagebox.showwarning("接口地址不正确", "接口地址应以 https:// 开头，例如 https://api.deepseek.com", parent=win)
             return
-        try:
-            encrypted = ai_engine.protect_secret(key)
-            self.ai_key_file.parent.mkdir(parents=True, exist_ok=True)
-            self.ai_key_file.write_text(encrypted, encoding="utf-8")
-        except Exception as exc:
-            messagebox.showerror("保存密钥失败", f"无法用 Windows DPAPI 保存密钥：{exc}", parent=win)
-            return
-        self.ai_api_key = key
+        if key:
+            try:
+                encrypted = ai_engine.protect_secret(key)
+                self.ai_key_file.parent.mkdir(parents=True, exist_ok=True)
+                self.ai_key_file.write_text(encrypted, encoding="utf-8")
+            except Exception as exc:
+                messagebox.showerror("保存密钥失败", f"无法用 Windows DPAPI 保存密钥：{exc}", parent=win)
+                return
+            self.ai_api_key = key
         self.ai_base_url = base_url.rstrip("/")
         self.ai_model = model
         self.ai_thinking = bool(thinking)
         self.ai_auto_submit = bool(auto_submit)
+        self.answer_mode = answer_mode
         self._save_settings()
         self._refresh_ai_status()
-        self.log(f"AI 设置已保存：DeepSeek / {self.ai_model} / {'思考' if self.ai_thinking else '非思考'} / {'自动提交' if self.ai_auto_submit else '只填不提交'}。API Key 已用 Windows DPAPI 加密保存在本机。")
+        if self.answer_mode == ANSWER_MODE_FEEDBACK:
+            self.log("答题设置已保存：标准答案回显重做（全自动）——乱选提交→读取平台正确答案→重做修正→100分；不调用 DeepSeek，无需 Key。")
+        else:
+            self.log(f"答题设置已保存：DeepSeek / {self.ai_model} / {'思考' if self.ai_thinking else '非思考'} / {'自动提交' if self.ai_auto_submit else '只填不提交'}。")
         try:
             win.grab_release()
             win.destroy()
@@ -505,9 +529,9 @@ class AssistantApp:
             self._ai_dialog = None
         win = ctk.CTkToplevel(self.root)
         self._ai_dialog = win
-        win.title("DeepSeek AI 设置")
-        win.geometry("620x790")
-        win.minsize(580, 760)
+        win.title("答题设置")
+        win.geometry("620x900")
+        win.minsize(580, 860)
         win.configure(fg_color=BG)
         try:
             win.transient(self.root)
@@ -519,16 +543,32 @@ class AssistantApp:
         card.pack(fill="both", expand=True, padx=18, pady=16)
         inner = ctk.CTkFrame(card, fg_color="transparent")
         inner.pack(fill="both", expand=True, padx=20, pady=16)
-        ctk.CTkLabel(inner, text="DeepSeek 自动答题设置", font=font(19, "bold"), text_color=INK, anchor="w").pack(fill="x")
+        ctk.CTkLabel(inner, text="答题设置", font=font(19, "bold"), text_color=INK, anchor="w").pack(fill="x")
         ctk.CTkLabel(
             inner,
-            text="在 https://platform.deepseek.com 登录 → 充值 → API keys → 创建并复制 Key。\nKey 只保存在本机并由 Windows DPAPI 加密，不会写入日志或发到其它地方。",
+            text="默认“标准答案回显重做”：每份作业先盲填并提交，再读取平台标准答案重做修正到100分，全程自动，不需要 DeepSeek Key。\n如需改用 DeepSeek 首轮答题：到 https://platform.deepseek.com 创建 Key 并选择下方 DeepSeek 模式。",
             font=font(11),
             text_color=MUTED,
             justify="left",
             anchor="w",
             wraplength=540,
         ).pack(fill="x", pady=(4, 12))
+
+        ctk.CTkLabel(inner, text="答题方式（选择后点保存设置生效）", font=font(12, "bold"), text_color=INK, anchor="w").pack(fill="x", pady=(2, 3))
+        mode_var = tk.StringVar(value=MODE_LABELS.get(self.answer_mode, MODE_LABELS[ANSWER_MODE_FEEDBACK]))
+        ctk.CTkOptionMenu(
+            inner,
+            variable=mode_var,
+            values=[MODE_LABELS[ANSWER_MODE_FEEDBACK], MODE_LABELS[ANSWER_MODE_DEEPSEEK]],
+            height=36,
+            corner_radius=9,
+            fg_color=BLUE_SOFT,
+            button_color="#BFDBFE",
+            button_hover_color="#93C5FD",
+            text_color=INK,
+            font=font(12, "bold"),
+            dropdown_font=font(12),
+        ).pack(fill="x", pady=(0, 6))
 
         def field(label: str, initial: str, *, secret: bool = False, hint: str = ""):
             ctk.CTkLabel(inner, text=label, font=font(12, "bold"), text_color=INK, anchor="w").pack(fill="x", pady=(6, 2))
@@ -543,7 +583,7 @@ class AssistantApp:
                 ctk.CTkLabel(inner, text=hint, font=font(10), text_color=MUTED, anchor="w", justify="left", wraplength=540).pack(fill="x", pady=(1, 0))
             return var
 
-        key_var = field("DeepSeek API Key", self.ai_api_key, secret=True, hint="形如 sk-…；留空无法答题。")
+        key_var = field("DeepSeek API Key（仅 DeepSeek 模式需要）", self.ai_api_key, secret=True, hint="形如 sk-…；默认回显重做模式可留空。")
         base_var = field("接口地址 Base URL", self.ai_base_url, hint="官方默认 https://api.deepseek.com（OpenAI 兼容格式）。")
         model_var = field("模型名称", self.ai_model, hint="官方当前模型：deepseek-flash；也可手动填写其它可用模型名。")
 
@@ -576,7 +616,10 @@ class AssistantApp:
         ctk.CTkButton(
             btns, text="保存设置", width=120, height=38, corner_radius=10,
             fg_color=PRIMARY, hover_color=PRIMARY_HOVER, text_color="#FFFFFF", font=font(12, "bold"),
-            command=lambda: self._save_ai_settings(win, key_var.get(), base_var.get(), model_var.get(), think_var.get(), auto_var.get()),
+            command=lambda: self._save_ai_settings(
+                win, key_var.get(), base_var.get(), model_var.get(), think_var.get(), auto_var.get(),
+                ANSWER_MODE_DEEPSEEK if mode_var.get() == MODE_LABELS[ANSWER_MODE_DEEPSEEK] else ANSWER_MODE_FEEDBACK,
+            ),
         ).pack(side="right")
         ctk.CTkButton(
             btns, text="取消", width=84, height=38, corner_radius=10,
@@ -604,11 +647,11 @@ class AssistantApp:
         tb = ctk.CTkFrame(header, fg_color="transparent")
         tb.pack(side="left", padx=(12, 0))
         ctk.CTkLabel(
-        tb, text="学习通作业助手 v3.1", font=font(22, "bold"), text_color=INK
+        tb, text="学习通作业助手 v4.0", font=font(22, "bold"), text_color=INK
         ).pack(anchor="w")
         ctk.CTkLabel(
             tb,
-            text="自动跟随当前网页 · 关键词/范围直选作业 · DeepSeek AI 读题作答（客观选择题）",
+            text="自动跟随当前网页 · 多作业逐项完成 · 盲填→平台答案→重做订正→100分全自动",
             font=font(11),
             text_color=MUTED,
         ).pack(anchor="w")
@@ -617,7 +660,7 @@ class AssistantApp:
         right_buttons.pack(side="right")
         ctk.CTkButton(
             right_buttons,
-            text="AI 设置",
+            text="答题设置",
             width=84,
             height=32,
             corner_radius=10,
@@ -2074,14 +2117,15 @@ class AssistantApp:
         if not self.list_url:
             messagebox.showinfo("请先读取作业", "请先登录学习通并进入课程的作业列表。")
             return
-        if not self.ai_api_key:
+        use_feedback = self.answer_mode == ANSWER_MODE_FEEDBACK
+        if not use_feedback and not self.ai_api_key:
             messagebox.showerror(
                 "还没有配置 DeepSeek",
-                "请先点右上角“AI 设置”，填写你在 DeepSeek 开放平台创建的 API Key 并保存。",
+                "当前是 DeepSeek 模式，请先点右上角“答题设置”填写 API Key 并保存；\n或者把答题方式切回“标准答案回显重做（全自动·默认）”。",
             )
             self.open_ai_settings()
             return
-        if not self.ai_auto_submit and len(selected_items) > 1:
+        if not use_feedback and not self.ai_auto_submit and len(selected_items) > 1:
             messagebox.showinfo(
                 "只填不提交模式",
                 "当前关闭了自动提交，一次只能处理 1 项作业，请只勾选一项；\n"
@@ -2108,10 +2152,17 @@ class AssistantApp:
             lines.append(f"• {it.title}（{score_txt}，{redo_txt}）")
 
         course_line = f"课程：{self.current_course_name}\n\n" if self.current_course_name else ""
-        if self.ai_auto_submit:
+        if use_feedback:
+            flow_line = (
+                "答题方式：标准答案回显重做（全自动）\n"
+                "每份作业独立按以下流程完成，全部自动提交，无需你动手：\n"
+                "① 先固定盲填并提交 → ② 读取学习通显示的标准答案 → ③ 按标准答案修正/重做并再次提交 → ④ 核验100分后才进入下一份。\n"
+                "不会调用 DeepSeek，不产生 API 费用；会消耗平台作答/重做次数。"
+            )
+        elif self.ai_auto_submit:
             flow_line = (
                 f"答题引擎：DeepSeek（{self.ai_model}，{'思考模式' if self.ai_thinking else '非思考模式'}）\n"
-                "流程：逐题读取题目 → DeepSeek 作答 → 自动填写 → 提交 → 核验成绩。\n"
+                "流程：逐题读取题目 → DeepSeek 作答 → 自动填写 → 提交 → 未满100自动订正到100。\n"
                 "提交会消耗平台作答/重做次数，并按实际 token 用量从你的 DeepSeek 账户扣费。"
             )
         else:
@@ -2133,16 +2184,19 @@ class AssistantApp:
         tasks = [it.title for it in selected_items]
         list_url = self.list_url
         auto_submit = self.ai_auto_submit
-        fill_only = not auto_submit
-        client = self._make_ai_client()
-        self.set_busy(True, "DeepSeek 正在答题……")
+        fill_only = (not use_feedback) and (not auto_submit)
+        client = None if use_feedback else self._make_ai_client()
+        self.set_busy(True, "全自动逐项处理中……" if use_feedback else "DeepSeek 正在答题……")
         self.progress.set(0)
-        self.log(
-            "开始执行（DeepSeek "
-            + self.ai_model
-            + ("，自动提交）：" if auto_submit else "，只填不提交）：")
-            + "、".join(tasks)
-        )
+        if use_feedback:
+            self.log("开始全自动执行（标准答案回显重做：盲填→读答案→重做→100分）：" + "、".join(tasks))
+        else:
+            self.log(
+                "开始执行（DeepSeek "
+                + self.ai_model
+                + ("，自动提交）：" if auto_submit else "，只填不提交）：")
+                + "、".join(tasks)
+            )
 
         def job(w: BrowserWorker):
             pages = w.active_live_pages()
@@ -2156,7 +2210,7 @@ class AssistantApp:
                 self.root.after(
                     0,
                     lambda i=idx, n=total, t=task: self.run_status.configure(
-                        text=f"DeepSeek 正在作答 {i}/{n}：{t}"
+                        text=(f"全自动处理 {i}/{n}：{t}" if use_feedback else f"DeepSeek 正在作答 {i}/{n}：{t}")
                     ),
                 )
                 self.thread_log(f"=== 开始：{task} ===")
@@ -2164,16 +2218,34 @@ class AssistantApp:
                 core.ensure_old_ui_and_logged_in(page)
                 page = core.open_work_from_list(page, task, self.thread_log)
                 w.page = page
-                metrics = core.run_ai_attempt(
-                    page,
-                    task,
-                    self.result_dir,
-                    client,
-                    log=self.thread_log,
-                    fill_only=fill_only,
-                )
+                if use_feedback:
+                    metrics = core.run_current_attempt(
+                        page,
+                        task,
+                        self.result_dir,
+                        log=self.thread_log,
+                        already_open=True,
+                        list_url=list_url,
+                    )
+                else:
+                    metrics = core.run_ai_attempt(
+                        page,
+                        task,
+                        self.result_dir,
+                        client,
+                        log=self.thread_log,
+                        fill_only=fill_only,
+                    )
                 self.root.after(0, lambda p=idx / total: self.progress.set(p))
-                if metrics.get("submitted"):
+                if use_feedback:
+                    fp = metrics.get("first_pass") or {}
+                    score_txt = f"{metrics.get('final_score') or '-'} 分（{metrics.get('final_status')}）"
+                    summary.append(f"{task}：{score_txt}")
+                    self.thread_log(
+                        f"{task} 全自动完成：盲填首轮命中 {fp.get('fully_correct', '-')}/{fp.get('total', metrics.get('total', '-'))}，"
+                        f"已按平台标准答案自动重做订正，最终 {score_txt}，用时 {metrics.get('duration_seconds')} 秒。"
+                    )
+                elif metrics.get("submitted"):
                     score_txt = f"{metrics.get('final_score') or '-'} 分（{metrics.get('final_status')}）"
                     summary.append(f"{task}：{score_txt}")
                     self.thread_log(
@@ -2188,7 +2260,7 @@ class AssistantApp:
                         f"估算费用 ¥{metrics.get('ai_cost_cny', 0):.4f}。"
                     )
                 try:
-                    suffix = "AI已填待提交" if fill_only else "AI完成状态"
+                    suffix = ("完成状态" if use_feedback else ("AI已填待提交" if fill_only else "AI完成状态"))
                     page.screenshot(
                         path=str(
                             self.result_dir / f"{core.safe_filename(task)}-{suffix}.png"
@@ -2219,12 +2291,20 @@ class AssistantApp:
                 return
             self._apply_work_list(snap.url, items, snap.course_name)
             self.log("全部完成。" + "；".join(summary))
-            messagebox.showinfo(
-                "执行完成",
-                "已使用 DeepSeek 完成所选作业：\n\n"
-                + "\n".join(summary)
-                + "\n\n逐题答案、token 用量与估算费用见 results 文件夹中的 *-AI-report.json。",
-            )
+            if use_feedback:
+                messagebox.showinfo(
+                    "全自动执行完成",
+                    "已逐项全自动完成所选作业（盲填提交 → 读取平台标准答案 → 自动重做订正 → 核验100分），全部由软件自动提交，无需人工操作：\n\n"
+                    + "\n".join(summary)
+                    + "\n\n每份作业的详细报告和完成截图见 results 文件夹。",
+                )
+            else:
+                messagebox.showinfo(
+                    "执行完成",
+                    "已使用 DeepSeek 完成所选作业：\n\n"
+                    + "\n".join(summary)
+                    + "\n\n逐题答案、token 用量与估算费用见 results 文件夹中的 *-AI-report.json。",
+                )
 
         def err(exc: Exception) -> None:
             self.set_busy(False, "执行中断")

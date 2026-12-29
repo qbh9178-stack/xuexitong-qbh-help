@@ -582,10 +582,90 @@ class VisibleCardTemplateTests(unittest.TestCase):
                 self.assertIn("做作业", row["entry_hint"])
 
 
+class NestedActionButtonTests(unittest.TestCase):
+    """2026-12-28 真实页面：外层 div.titOper 的文字也是“做作业”，但真正可点的是里面靠右的 a.inspectTask。"""
+
+    HTML = """
+    <div class="course-list">
+      <div class="work-card">
+        <div class="titTxt">
+          <p class="clearfix"><a href="javascript:void(0);" class="inspectTask" data="56722120" title="第五章">第五章</a></p>
+          <span>开始时间：2026-10-12 17:18</span>
+          <span>截止时间：2027-02-28 17:18</span>
+          <span>作业状态：<strong>待做</strong></span>
+        </div>
+        <div class="titOper" style="width:314px;height:52px">
+          <p class="clearfix"><a class="Btn_red_1 fr inspectTask" href="javascript:void(0);" data="56722120" onclick="window.__clicked='inner-answer'"><span>做作业</span></a></p>
+        </div>
+      </div>
+      <div class="work-card">
+        <div class="titTxt">
+          <p class="clearfix"><a href="javascript:void(0);" class="inspectTask" title="实验7提交">实验7提交</a></p>
+          <span>作业状态：<strong>待批阅</strong></span>
+        </div>
+        <div class="titOper" style="width:314px;height:52px">
+          <p class="clearfix"><a class="Btn_blue_1 fr" href="javascript:void(0);" onclick="window.__clicked='inner-view'"><span>查看</span></a></p>
+        </div>
+      </div>
+    </div>
+    """
+
+    def test_outer_text_container_resolves_to_inner_anchor(self) -> None:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="msedge", headless=True)
+            page = browser.new_page()
+            page.set_content(self.HTML)
+            rows = page.evaluate(core.VISIBLE_LIST_JS)
+            registry = page.evaluate(
+                "() => (window.__xxtWorkEntries || []).map(e => ({tag: e.clickable.tagName, cls: String(e.clickable.className), label: e.label, title: e.title}))"
+            )
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["title"], "第五章")
+            self.assertTrue(rows[0]["can_open"])
+            self.assertFalse(rows[1]["can_open"])
+            self.assertEqual(registry[0]["tag"], "A", registry)
+            self.assertIn("Btn_red_1", registry[0]["cls"])
+            self.assertEqual(registry[1]["tag"], "A", registry)
+            # 用真实鼠标点击注册的控件，事件应落在内部的 a 上，而不是外层 div 的空白中心
+            idx = 0
+            attr = page.locator('[data-xxt-entry="0"]').first
+            attr.click()
+            self.assertEqual(page.evaluate("() => window.__clicked"), "inner-answer")
+            browser.close()
+
+    def test_bracketed_redo_is_recognized_as_action(self) -> None:
+        html = """
+        <ul>
+          <li class="lookLi">
+            <div class="titTxt"><a title="第五章">第五章</a><span>作业状态：<strong>已完成</strong> <a href="javascript:void(0);" onclick="window.__redo=1">[重做]</a></span><span>61.7分</span></div>
+            <div class="titOper"><p><a class="Btn_blue_1 fr" href="javascript:void(0);" onclick="window.__view=1"><span>查看</span></a></p></div>
+          </li>
+        </ul>
+        """
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="msedge", headless=True)
+            page = browser.new_page()
+            page.set_content(html)
+            rows = page.evaluate(core.VISIBLE_LIST_JS)
+            actions = page.evaluate("() => window.__xxtWorkActions || []")
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["title"], "第五章")
+            self.assertEqual(rows[0]["status"], "已完成")
+            self.assertEqual(rows[0]["score"], "61.7")
+            self.assertTrue(rows[0]["can_open"], rows)
+            self.assertTrue(rows[0]["do_entry"], rows)
+            self.assertEqual({a["actionText"] for a in actions}, {"查看", "重做"})
+            redo = next(a for a in actions if a["actionText"] == "重做")
+            page.locator(f'[data-xxt-action="{redo["i"]}"]').first.click()
+            self.assertEqual(page.evaluate("() => window.__redo"), 1)
+            browser.close()
+
+
 class MockDeepSeekState:
     def __init__(self) -> None:
         self.requests: list[dict] = []
         self.mode = "correct"
+        self.script: list[str] = []
 
 
 class MockDeepSeekHandler(http.server.BaseHTTPRequestHandler):
@@ -599,7 +679,9 @@ class MockDeepSeekHandler(http.server.BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(n).decode("utf-8"))
         self.state.requests.append(payload)
         user = payload["messages"][-1]["content"]
-        if self.state.mode == "bad_json":
+        if self.state.script:
+            content = self.state.script.pop(0)
+        elif self.state.mode == "bad_json":
             content = "我觉得答案是B"
         elif "题型：多选题" in user:
             content = json.dumps({"answers": ["C", "A"]})
@@ -691,6 +773,76 @@ class DeepSeekUnitTests(unittest.TestCase):
             with self.assertRaises(ai_engine.AIError) as ctx:
                 ai_engine.DeepSeekClient(api_key="").solve_question(q)
             self.assertIn("API Key", str(ctx.exception))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_parse_answer_robust_formats(self) -> None:
+        options = [{"key": chr(65 + i), "text": f"选项{chr(65 + i)}"} for i in range(10)]  # A..J
+        qm = {"index": 125, "type": "multi", "options": options}
+        cases = {
+            '{"answers":["A","C","I"]}': ["A", "C", "I"],
+            '{"answer":"A,C,I"}': ["A", "C", "I"],
+            '{"answers":"A、C、E"}': ["A", "C", "E"],
+            '{"answers":"ace"}': ["A", "C", "E"],
+            '{"answers":"ACEGI"}': ["A", "C", "E", "G", "I"],
+            '{"answers":[1,3,9]}': ["A", "C", "I"],
+            '{"answers":[0,2,8]}': ["A", "C", "I"],
+            '{"answers":{"A":true,"C":true,"D":false}}': ["A", "C"],
+            '{"answers":[{"key":"C"},{"key":"A"},{"key":"I"}]}': ["A", "C", "I"],
+            '{"answers":["选项A","选项C"]}': ["A", "C"],
+            '{"answers":"A. 选项A、C. 选项C"}': ["A", "C"],
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(ai_engine.parse_answer_json(raw, qm), expected)
+        with self.assertRaises(ai_engine.AIError) as ctx:
+            ai_engine.parse_answer_json('{"answers":["Z"]}', qm)
+        self.assertIn("原始回复", str(ctx.exception))
+        qs = {"index": 1, "type": "single", "options": [{"key": "A", "text": "甲"}, {"key": "B", "text": "乙"}]}
+        self.assertEqual(ai_engine.parse_answer_json('{"answers":"乙"}', qs), ["B"])
+        self.assertEqual(ai_engine.parse_answer_json("答案：B", qs), ["B"])
+
+    def test_repair_retry_and_raw_reply_in_error(self) -> None:
+        replies = ['{"answers":["不知道"]}', '{"answers":["B"]}']
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            requests: list[dict] = []
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(n).decode("utf-8"))
+                Handler.requests.append(payload)
+                content = replies.pop(0) if replies else "确实无法作答"
+                body = json.dumps({
+                    "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            client = ai_engine.DeepSeekClient(api_key="sk-test", base_url=f"http://127.0.0.1:{port}")
+            q = {"index": 1, "type": "single", "stem": "练习", "options": [{"key": "A", "text": "甲"}, {"key": "B", "text": "乙"}]}
+            self.assertEqual(client.solve_question(q), ["B"])
+            self.assertEqual(len(Handler.requests), 2)
+            second_user = Handler.requests[1]["messages"][-1]["content"]
+            self.assertIn("上一次输出格式不符合要求", second_user)
+            self.assertIn("有效的选项字母只有：A/B", second_user)
+            # 连续三次都无效：报错必须带模型原始回复，便于定位
+            with self.assertRaises(ai_engine.AIError) as ctx:
+                client.solve_question(q)
+            self.assertIn("模型原始回复", str(ctx.exception))
+            self.assertIn("确实无法作答", str(ctx.exception))
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -812,6 +964,144 @@ class AIWorkflowE2ETests(unittest.TestCase):
                     report = json.loads((out_dir / "第二章-AI-report.json").read_text(encoding="utf-8"))
                     self.assertEqual(report["model"], "deepseek-flash")
                     self.assertNotIn("sk-e2e", json.dumps(report))
+                    browser.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            ds.shutdown()
+            ds.server_close()
+
+    def test_low_passing_score_auto_reads_feedback_redoes_and_reaches_100(self) -> None:
+        """DeepSeek首轮仅得80（已完成但未满100）：自动查看标准答案→重做→提交到100。"""
+        st = MockChaoxingState()
+        st.mode = "pass_80_first"
+
+        class BoundHandler(MockHandler):
+            pass
+
+        BoundHandler.state = st
+        ds_state = MockDeepSeekState()
+        # 首轮AI故意给出错误答案：单选A(应B)、多选AB(应AC)、判断A(应B)
+        ds_state.script = [
+            json.dumps({"answers": ["A"]}),
+            json.dumps({"answers": ["A", "B"]}),
+            json.dumps({"answers": ["A"]}),
+        ]
+
+        class Handler(MockDeepSeekHandler):
+            pass
+
+        Handler.state = ds_state
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), BoundHandler)
+        ds = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        ds_port = ds.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=ds.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                out_dir = Path(td) / "results"
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(channel="msedge", headless=True)
+                    ctx = browser.new_context()
+                    ctx.add_init_script(core.SAME_TAB_INIT_SCRIPT)
+                    page = ctx.new_page()
+                    page.goto(f"http://127.0.0.1:{port}/mooc-ans/work/getAllWork?courseId=1&classId=2")
+                    # 先正常点进作答页（模拟用户已从列表进入）
+                    page = core.open_work_from_list(page, "第二章", lambda _m: None)
+                    self.assertIn("doHomeWorkNew", page.url)
+                    client = ai_engine.DeepSeekClient(
+                        api_key="sk-e2e", base_url=f"http://127.0.0.1:{ds_port}", model="deepseek-flash"
+                    )
+                    logs: list[str] = []
+                    metrics = core.run_ai_attempt(page, "第二章", out_dir, client, log=logs.append)
+                    text = "\n".join(logs)
+                    self.assertTrue(metrics["success"])
+                    self.assertEqual(metrics["initial_ai_score"], "80")
+                    self.assertEqual(metrics["final_score"], "100")
+                    self.assertEqual(metrics["final_status"], "已完成")
+                    self.assertEqual(metrics["correction_rounds"], 1)
+                    self.assertEqual(metrics["ai_calls"], 3)  # 纠错阶段不重复调用DeepSeek
+                    self.assertEqual(st.attempt_num, 2)     # 普通提交1次 + 订正重做提交1次
+                    self.assertIn("平台标准答案", text)
+                    self.assertIn("重做", text)
+                    self.assertIn("最终状态：已完成 100分", text)
+                    report = json.loads((out_dir / "第二章-AI-report.json").read_text(encoding="utf-8"))
+                    self.assertEqual(report["initial_ai_score"], "80")
+                    self.assertEqual(report["correction_rounds"], 1)
+                    self.assertEqual(report["final_score"], "100")
+                    browser.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            ds.shutdown()
+            ds.server_close()
+
+    def test_format_failure_fills_partial_and_resumes_from_checkpoint(self) -> None:
+        st = MockChaoxingState()
+
+        class BoundHandler(MockHandler):
+            pass
+
+        BoundHandler.state = st
+        ds_state = MockDeepSeekState()
+        # 第1题正常；第2题连续3次（首次+2次格式重试）都返回无法解析的内容
+        ds_state.script = [
+            json.dumps({"answers": ["B"]}),
+            '{"answers":["不知道"]}', '{"answers":["不知道"]}', '{"answers":[]}',
+        ]
+
+        class Handler(MockDeepSeekHandler):
+            pass
+
+        Handler.state = ds_state
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), BoundHandler)
+        ds = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        ds_port = ds.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=ds.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                out_dir = Path(td) / "results"
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(channel="msedge", headless=True)
+                    page = browser.new_page()
+                    page.goto(f"http://127.0.0.1:{port}/mooc-ans/work/doHomeWorkNew?workId=2")
+                    client = ai_engine.DeepSeekClient(
+                        api_key="sk-e2e", base_url=f"http://127.0.0.1:{ds_port}", model="deepseek-flash"
+                    )
+                    logs: list[str] = []
+                    with self.assertRaises(core.WorkflowError) as ctx:
+                        core.run_ai_attempt(page, "第二章", out_dir, client, log=logs.append)
+                    msg = str(ctx.exception)
+                    self.assertIn("第 2 题", msg)
+                    self.assertIn("1/3", msg)
+                    self.assertIn("模型原始回复", msg)
+                    self.assertIn("不知道", msg)  # raw reply is included in error
+                    progress_file = out_dir / "第二章-AI-progress.json"
+                    self.assertTrue(progress_file.exists())
+                    prog = json.loads(progress_file.read_text(encoding="utf-8"))
+                    self.assertEqual(list(prog["items"].keys()), ["1"])
+                    self.assertEqual(prog["items"]["1"]["answer"], ["B"])
+                    # 第一题已经真实勾选，第2/3题尚未填写
+                    self.assertTrue(page.locator('input[name="q1"][value="B"]').is_checked())
+                    self.assertFalse(page.locator('input[name="q2"][value="A"]').is_checked())
+                    self.assertEqual(len(ds_state.requests), 4)  # 1 valid + 3 invalid attempts for Q2
+                    self.assertIn("有效的选项字母只有", ds_state.requests[2]["messages"][-1]["content"])
+                    self.assertFalse((out_dir / "第二章-AI完成状态.png").exists())
+
+                    # 重新执行：第1题从断点复用，只请求第2、3题，随后正常提交100
+                    logs2: list[str] = []
+                    metrics = core.run_ai_attempt(page, "第二章", out_dir, client, log=logs2.append)
+                    self.assertTrue(metrics["success"])
+                    self.assertEqual(metrics["final_score"], "100")
+                    self.assertEqual(metrics["reused_answers"], 1)
+                    self.assertEqual(metrics["ai_calls"], 2)
+                    self.assertEqual(len(ds_state.requests), 6)
+                    self.assertEqual(metrics["answers"], {"1": ["B"], "2": ["A", "C"], "3": ["B"]})
+                    self.assertTrue(any("断点" in m for m in logs2))
+                    self.assertFalse(progress_file.exists())
                     browser.close()
         finally:
             httpd.shutdown()

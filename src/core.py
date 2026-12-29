@@ -357,7 +357,8 @@ VISIBLE_LIST_JS = r"""
 () => {
   const norm = (s) => (s || '').replace(/[\s\u00a0]+/g, ' ').trim();
   const sq = (s) => (s || '').replace(/[\s\u00a0]+/g, '');
-  const DO_WORDS = '做作业|开始做作业|开始做|去做作业|去完成|去作答|开始作答|立即作答|继续做作业|继续做|继续作答|重做作业|重做|重新做|再次作答|再次做|进入作业';
+  const cleanAction = (s) => sq(s).replace(/[\[\]【】()（）「」『』<>《》]/g, '');
+  const DO_WORDS = '做作业|开始做作业|开始做|去做作业|去完成|去作答|开始作答|立即作答|继续做作业|继续做|继续作答|重做作业|重做|重新做|申请重做|申请重做作业|重新作答|再次作答|再次做|再做一次|进入作业';
   const ACTION_RE = new RegExp('^(?:' + DO_WORDS + '|查看|查看详情|查看作业|查看答案|查看解析)$');
   const DO_RE = new RegExp('^(?:' + DO_WORDS + ')$');
   const META_RE = /^(?:作业状态|开始时间|截止时间|创建时间|发布时间|结束时间|作业类型|作业名称)/;
@@ -382,18 +383,25 @@ VISIBLE_LIST_JS = r"""
   // 1) 收集所有可见的作答/查看按钮（同一条件的内层 span 与外层 a 只取一次）
   const matched = [];
   const nodes = Array.from(document.querySelectorAll(
-    'a,button,input[type="button"],input[type="submit"],[role="button"],[onclick],span,div'
+    'a,button,input[type="button"],input[type="submit"],[role="button"],[onclick],span,div,strong'
   ));
   for (const el of nodes) {
     const raw = labelOf(el);
     if (!raw || raw.length > 16) continue;
-    const txt = sq(raw);
+    const txt = cleanAction(raw);
     if (!ACTION_RE.test(txt)) continue;
     if (!visible(el)) continue;
-    const clickable = clickableOf(el);
+    let clickable = clickableOf(el);
+    // v3.2: 真实页面里 <div class="titOper"><p><a class="Btn_red_1 inspectTask"><span>做作业</span></a></p></div>
+    // 外层 div 的文字同样是“做作业”，但真正可点击的是右侧的小 <a>。若选中外层 div，
+    // Playwright 会点在 div 正中间而错过右侧按钮，所以必须优先落到内部的交互控件。
+    if (clickable === el && !['A', 'BUTTON', 'INPUT'].includes(String(el.tagName || '').toUpperCase())) {
+      const inner = el.querySelector('a,button,input[type="button"],input[type="submit"],[role="button"],[onclick]');
+      if (inner && ACTION_RE.test(cleanAction(labelOf(inner)))) clickable = inner;
+    }
     if (!visible(clickable)) continue;
     let label = labelOf(clickable);
-    let actionText = sq(label);
+    let actionText = cleanAction(label);
     if (!ACTION_RE.test(actionText)) { label = raw; actionText = txt; }
     // 顶部导航里的“查看”不是作业按钮
     if (/^查看/.test(actionText) && clickable.closest('nav,header')) continue;
@@ -417,7 +425,7 @@ VISIBLE_LIST_JS = r"""
         let t = norm(cand.getAttribute('title') || '') || norm(cand.innerText || cand.textContent || '');
         if (!t || t.length < 2 || t.length > 100) continue;
         if (META_RE.test(t)) continue;
-        if (ACTION_RE.test(sq(t))) continue;
+      if (ACTION_RE.test(cleanAction(t))) continue;
         if (/作业状态[：:]|开始时间[：:]|截止时间[：:]|\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}/.test(t)) continue;
         if (/^(待做|已完成|待批阅|未开始|已过期|待重做)$/.test(t)) continue;
         return t;
@@ -455,13 +463,28 @@ VISIBLE_LIST_JS = r"""
       box = box.parentElement;
       depth += 1;
     }
-    if (best) cards.push({ box: best.box, title: best.title, text: best.text, matched: m });
+    if (best) {
+      m._title = best.title;
+      let groupKey = best.box;
+      try { groupKey = best.box.closest('li.lookLi') || best.box; } catch (_) {}
+      cards.push({ box: best.box, groupKey, title: best.title, text: best.text, matched: m });
+    }
   }
+
+  // v3.4: 额外给每个可见动作打上 data-xxt-action，供“查看答案/重做”流程精确定位同一张卡片的按钮
+  const actionRegistry = [];
+  for (const m of matched) {
+    if (!m._title) continue;
+    const ai = actionRegistry.length;
+    try { m.clickable.setAttribute('data-xxt-action', String(ai)); } catch (_) {}
+    actionRegistry.push({ i: ai, title: m._title, label: m.label, actionText: m.actionText, doEntry: m.doEntry });
+  }
+  try { window.__xxtWorkActions = actionRegistry; } catch (_) {}
 
   // 4) 同一张卡片可能同时有“做作业”和“查看”，优先保留作答按钮
   const grouped = [];
   for (const c of cards) {
-    const old = grouped.find((g) => g.box === c.box);
+    const old = grouped.find((g) => g.groupKey === c.groupKey);
     if (!old) { grouped.push(c); continue; }
     if (c.matched.doEntry && !old.matched.doEntry) grouped[grouped.indexOf(old)] = c;
   }
@@ -2056,13 +2079,105 @@ def _read_answers_from_view_and_reenter(
     return review_items, first_pass
 
 
+def _score_is_perfect(score: Optional[str]) -> bool:
+    if score is None:
+        return False
+    m = re.search(r"\d+(?:\.\d+)?", str(score))
+    if not m:
+        return False
+    try:
+        return abs(float(m.group(0)) - 100.0) < 0.01
+    except Exception:
+        return False
+
+
+def _click_card_action(page: Page, title: str, predicate, log: LogFn = default_log) -> bool:
+    """在当前作业列表里按卡片标题和动作类型精确点击一个按钮（用于查看答案 / 重做）。"""
+    try:
+        page.evaluate(VISIBLE_LIST_JS)
+        actions = page.evaluate("() => window.__xxtWorkActions || []") or []
+    except Exception:
+        actions = []
+    target = normalize_space(title)
+    hit = next(
+        (
+            a for a in actions
+            if normalize_space(str(a.get("title") or "")) == target and predicate(str(a.get("actionText") or ""))
+        ),
+        None,
+    )
+    if hit is None:
+        return False
+    idx = int(hit["i"])
+    try:
+        loc = page.locator(f'[data-xxt-action="{idx}"]').first
+        loc.click(timeout=8000)
+        return True
+    except Exception:
+        return bool(
+            page.evaluate(
+                """(i) => {
+                    const el = document.querySelector('[data-xxt-action="' + i + '"]');
+                    if (!el) return false;
+                    try { el.scrollIntoView({block: 'center'}); } catch (_) {}
+                    el.click();
+                    return true;
+                }""",
+                idx,
+            )
+        )
+
+
+def _read_review_and_reenter_visible(
+    page: Page, task_title: str, list_url: str, log: LogFn = default_log
+) -> tuple[list[ReviewItem], Page]:
+    """已完成但未满100时：点“查看”读取平台标准答案，再返回列表点“重做”进入新一轮。"""
+    log(f"[纠错] {task_title} 未满100分，打开“查看”页读取平台标准答案…")
+    clicked = _click_card_action(page, task_title, lambda t: t.startswith("查看"), log)
+    if not clicked:
+        raise WorkflowError("列表中找不到该作业可见的“查看”入口。")
+
+    feedback_page = None
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        candidates = [page]
+        try:
+            candidates += [p for p in page.context.pages if p is not page and not p.is_closed()]
+        except Exception:
+            pass
+        for p in candidates:
+            try:
+                if p.is_closed():
+                    continue
+                if has_feedback(p):
+                    feedback_page = p
+                    break
+            except Exception:
+                continue
+        if feedback_page is not None:
+            break
+        page.wait_for_timeout(300)
+    if feedback_page is None:
+        raise WorkflowError("“查看”页没有出现“正确答案/我的答案”回显，无法读取平台标准答案。")
+
+    review_items = read_review(feedback_page)
+    log(f"[纠错] 已从平台查看页读取 {len(review_items)} 题标准答案。")
+
+    navigate_and_focus(feedback_page, list_url, timeout=45000)
+    if is_login_page(feedback_page.url) or not is_work_list_page(feedback_page.url):
+        raise WorkflowError(f"读取查看页答案后未能返回作业列表，当前地址：{feedback_page.url[:160]}")
+    attempt_page = open_work_from_list(feedback_page, task_title, log)
+    _wait_until_attempt_loaded(attempt_page)
+    return review_items, attempt_page
+
+
 def _verify_final_hundred(page: Page, task_title: str, log: LogFn) -> WorkItem:
     final_item = None
     for _ in range(20):
         page.wait_for_timeout(500)
         try:
             final_item = find_work_item(page, task_title)
-            if final_item.status == "已完成" and final_item.score == "100":
+            if final_item.status == "已完成" and _score_is_perfect(final_item.score):
                 break
         except WorkflowError:
             continue
@@ -2111,7 +2226,7 @@ def run_current_attempt(
             log(f"首轮命中：{metrics['first_pass']}")
         else:
             current_item = find_work_item(page, task_title)
-            if current_item.status == "已完成" and current_item.score == "100":
+            if current_item.status == "已完成" and _score_is_perfect(current_item.score):
                 log("首轮即已达到 100 分。")
                 metrics["first_pass"] = {
                     "total": count,
@@ -2122,10 +2237,12 @@ def run_current_attempt(
                 already_verified_100 = True
                 review_items = []
             else:
-                review_items, fp = _read_answers_from_view_and_reenter(
-                    page, task_title, saved_list_url, log
+                log(f"首轮盲填得分 {current_item.score or '未知'}，未满100分；自动查看平台标准答案并重做。")
+                review_list_url = saved_list_url or page.url
+                review_items, page = _read_review_and_reenter_visible(
+                    page, task_title, review_list_url, log
                 )
-                metrics["first_pass"] = fp
+                metrics["first_pass"] = first_pass_accuracy(review_items)
 
     if not already_verified_100:
         apply_review(page, review_items)
@@ -2142,7 +2259,7 @@ def run_current_attempt(
     final_item = _verify_final_hundred(page, task_title, log)
     metrics["final_score"] = final_item.score
     metrics["final_status"] = final_item.status
-    metrics["success"] = final_item.status == "已完成" and final_item.score == "100"
+    metrics["success"] = final_item.status == "已完成" and _score_is_perfect(final_item.score)
     metrics["duration_seconds"] = round(time.time() - started, 1)
     write_attempt_report(out_dir / f"{safe_filename(task_title)}-report.json", metrics)
     if not metrics["success"]:
@@ -2207,27 +2324,82 @@ def run_ai_attempt(
     calls_before = int(getattr(client, "calls", 0) or 0)
     cost_before = float(getattr(client, "total_cost", 0.0) or 0.0)
     answers: dict[int, list[str]] = {}
+
+    def _fingerprint(q: dict) -> str:
+        import hashlib
+        payload = json.dumps(
+            [q.get("type"), q.get("ui"), q.get("stem"), q.get("options")],
+            ensure_ascii=False, sort_keys=True,
+        )
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+    checkpoint_file = out_dir / f"{safe_filename(task_title)}-AI-progress.json"
+    progress: dict = {"task": task_title, "total": len(questions), "items": {}}
+    try:
+        old = json.loads(checkpoint_file.read_text(encoding="utf-8"))
+        if isinstance(old, dict) and isinstance(old.get("items"), dict) and int(old.get("total") or 0) == len(questions):
+            progress["items"] = old["items"]
+    except Exception:
+        progress["items"] = {}
+    reused = 0
     for q in questions:
         idx = q["index"]
+        ent = progress["items"].get(str(idx))
+        valid = {o["key"] for o in q["options"]}
+        if isinstance(ent, dict) and ent.get("fingerprint") == _fingerprint(q):
+            keys = [str(k).upper() for k in (ent.get("answer") or [])]
+            if keys and all(k in valid for k in keys):
+                answers[idx] = keys
+                reused += 1
+    if reused:
+        log(f"[AI] 检测到断点进度：复用已保存的 {reused}/{len(questions)} 题答案，只需继续请求第 {max(answers) + 1} 题及之后（若题号连续）。")
+
+    failed: Optional[dict] = None
+    for q in questions:
+        idx = q["index"]
+        if idx in answers:
+            log(f"[AI] 第 {idx}/{len(questions)} 题（断点复用）→ {'、'.join(answers[idx])}")
+            continue
         if q.get("img_count"):
             log(f"[AI] 第 {idx} 题含 {q['img_count']} 张图片，纯文本模型可能影响正确率。")
         log(f"[AI] 第 {idx}/{len(questions)} 题（{q['type']}）请求 DeepSeek…")
-        keys = client.solve_question(q)
+        try:
+            keys = client.solve_question(q)
+        except ai_engine.AIError as exc:
+            log(f"[AI] 第 {idx} 题在自动重试后仍无法解析，保留已完成进度并准备填写已有答案。")
+            failed = {"index": idx, "error": str(exc)}
+            break
         valid = {o["key"] for o in q["options"]}
         if not keys or any(k not in valid for k in keys):
-            raise WorkflowError(f"第 {idx} 题 AI 返回的答案 {keys} 不在选项 {sorted(valid)} 中。")
+            failed = {"index": idx, "error": f"AI 返回的答案 {keys} 不在选项 {sorted(valid)} 中。"}
+            break
         answers[idx] = keys
+        progress["items"][str(idx)] = {"fingerprint": _fingerprint(q), "answer": keys, "type": q.get("type")}
+        try:
+            write_attempt_report(checkpoint_file, progress)
+        except Exception:
+            pass
         log(f"[AI] 第 {idx} 题 → {'、'.join(keys)}")
 
-    log("[AI] 正在把答案写入作答页…")
-    ai_engine.fill_answers(frame, questions, answers, log)
-    bad = ai_engine.verify_answers(frame, questions, answers)
-    if bad:
-        log(f"[AI] 第 {bad[:8]} 题填写校验未通过，重试一次…")
-        ai_engine.fill_answers(frame, questions, answers, log)
-        bad = ai_engine.verify_answers(frame, questions, answers)
-    if bad:
-        raise WorkflowError(f"以下题目答案未能成功勾选：{bad[:10]}，已停止，请在页面上人工检查。")
+    answered_questions = [q for q in questions if q["index"] in answers]
+    if answered_questions:
+        log(f"[AI] 正在把已得到的 {len(answered_questions)}/{len(questions)} 题答案写入作答页…")
+        ai_engine.fill_answers(frame, answered_questions, answers, log)
+        bad = ai_engine.verify_answers(frame, answered_questions, answers)
+        if bad:
+            log(f"[AI] 第 {bad[:8]} 题填写校验未通过，重试一次…")
+            ai_engine.fill_answers(frame, answered_questions, answers, log)
+            bad = ai_engine.verify_answers(frame, answered_questions, answers)
+        if bad:
+            raise WorkflowError(f"以下题目答案未能成功勾选：{bad[:10]}，已停止，请在页面上人工检查。答案进度已保存在 {checkpoint_file.name}。")
+    if failed is not None:
+        raised = len(answers)
+        raise WorkflowError(
+            f"第 {failed['index']} 题 AI 回复连续重试后仍无法解析：{failed['error']}\n"
+            f"已自动保存断点进度（{raised}/{len(questions)} 题），并把已得到的答案填入页面。"
+            "请直接再次点击“开始执行选中的作业”：新版会从断点继续，不会重复请求已完成的题目；"
+            "若同一题再次失败，请把本段报错（含模型原始回复）截图反馈。"
+        )
     log("[AI] 全部答案已填写并通过本地勾选校验。")
 
     usage_after = dict(getattr(client, "total_usage", {}) or {})
@@ -2246,6 +2418,7 @@ def run_ai_attempt(
         "ai_calls": calls_delta,
         "ai_usage": delta_usage,
         "ai_cost_cny": cost_delta if cost_delta > 0 else 0.0,
+        "reused_answers": reused,
     }
 
     if fill_only:
@@ -2263,36 +2436,76 @@ def run_ai_attempt(
         return metrics
 
     log("[AI] 全部答案填写完成，正在提交作业…")
-    result = submit_and_wait(page, log)
-    if result == "failed":
-        log("[AI] DeepSeek 首轮未达及格线，尝试读取平台正确答案回显并修正（兜底）。")
-        accept_failure_to_review(page, log)
-        review_items = read_review(page)
-        apply_review(page, review_items)
-        log("已按平台回显的标准答案修正全部作答，准备再次提交。")
+    max_correction_rounds = 3
+    correction_rounds = 0
+    initial_ai_score: Optional[str] = None
+    final_item: Optional[WorkItem] = None
+    while True:
         result = submit_and_wait(page, log)
         if result == "failed":
-            log("[AI] 修正后仍未达及格线，继续读取平台回显再修正一次。")
+            # 低于及格线时平台会直接回显“正确答案/我的答案”，读取后按标准答案修正再交。
+            if correction_rounds >= max_correction_rounds:
+                raise WorkflowError(f"{task_title} 连续自动订正 {max_correction_rounds} 轮后仍低于及格线，已停止。")
+            log(f"[纠错] DeepSeek 首轮/上一轮低于及格线，读取平台反馈的标准答案并修正（已用纠错轮次 {correction_rounds + 1}/{max_correction_rounds}）。")
             accept_failure_to_review(page, log)
             review_items = read_review(page)
             apply_review(page, review_items)
-            result = submit_and_wait(page, log)
-    if result != "list":
-        raise WorkflowError("AI 提交后没有回到作业列表，无法核验成绩。")
-    final_item = _wait_for_work_item_settled(page, task_title, log)
-    log(f"[AI] 最终状态：{final_item.status} {final_item.score or '-'}分。")
+            correction_rounds += 1
+            log("已按平台回显的标准答案修正全部作答，准备再次提交。")
+            continue
+        if result != "list":
+            raise WorkflowError("AI 提交后没有回到作业列表，无法核验成绩。")
+        list_url_now = page.url if is_work_list_page(page.url) else ""
+        final_item = _wait_for_work_item_settled(page, task_title, log)
+        if initial_ai_score is None:
+            initial_ai_score = final_item.score
+        log(f"[AI] 第 {correction_rounds + 1} 次提交后：{final_item.status} {final_item.score or '-'}分。")
+        if final_item.status == "已完成" and _score_is_perfect(final_item.score):
+            break
+        if final_item.status == "已完成" and correction_rounds < max_correction_rounds:
+            log(
+                f"[纠错] DeepSeek 首轮/上一轮得分 {final_item.score or '未知'}，未满100分；"
+                "不重新调用 DeepSeek，改用“查看”页的平台标准答案自动重做订正。"
+            )
+            if not list_url_now:
+                raise WorkflowError("当前不在作业列表页，无法自动进入查看/重做。")
+            try:
+                review_items, page = _read_review_and_reenter_visible(page, task_title, list_url_now, log)
+            except Exception as exc:
+                log(f"[纠错] 自动读取标准答案或重做失败：{exc}")
+                break
+            _wait_until_attempt_loaded(page)
+            apply_review(page, review_items)
+            correction_rounds += 1
+            log(f"[纠错] 已把 {len(review_items)} 题平台标准答案填入重做页（纠错轮次 {correction_rounds}/{max_correction_rounds}），准备提交。")
+            continue
+        break
+
+    assert final_item is not None
+    perfect = final_item.status == "已完成" and _score_is_perfect(final_item.score)
+    success = perfect or final_item.status == "待批阅"
+    log(f"[AI] 最终状态：{final_item.status} {final_item.score or '-'}分；首轮AI得分：{initial_ai_score or '-'}；自动订正轮次：{correction_rounds}。")
     metrics.update(
         {
             "submitted": True,
+            "initial_ai_score": initial_ai_score,
+            "correction_rounds": correction_rounds,
             "final_score": final_item.score,
             "final_status": final_item.status,
-            "success": final_item.status in ("已完成", "待批阅"),
+            "success": success,
             "duration_seconds": round(time.time() - started, 1),
         }
     )
     write_attempt_report(out_dir / f"{safe_filename(task_title)}-AI-report.json", metrics)
     if not metrics["success"]:
         raise WorkflowError(
-            f"{task_title} 已提交但未确认完成（当前：{final_item.status} {final_item.score or '-'}分）。"
+            f"{task_title} 已提交但未达到100分（当前：{final_item.status} {final_item.score or '-'}分，"
+            f"首轮AI得分 {initial_ai_score or '-'}，自动订正 {correction_rounds} 轮）。"
+            "可能该作业已用完重做次数、平台未提供标准答案回显或未找到“重做/查看”入口；"
+            f"详情已写入 {safe_filename(task_title)}-AI-report.json。"
         )
+    try:
+        checkpoint_file.unlink()
+    except Exception:
+        pass
     return metrics
